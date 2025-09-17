@@ -1,0 +1,61 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16
+    container_name: r3-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: energy_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d energy_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  # Run ETL once at startup so tables get created immediately
+  etl-once:
+    build:
+      context: .
+      dockerfile: etl_services/Dockerfile
+    container_name: r3-etl-once
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/energy_db
+    volumes:
+      - ./data/input.csv:/data/input.csv:ro
+    command: ["python", "-m", "energy_cost_aggregations.main", "/data/input.csv"]
+    restart: "no"
+
+  # Nightly schedule at 01:00 UTC
+  etl-cron:
+    build:
+      context: .
+      dockerfile: etl_services/Dockerfile
+    container_name: r3-etl-cron
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/energy_db
+    volumes:
+      - ./data/input.csv:/data/input.csv:ro
+    command:
+      - bash
+      - -lc
+      - |
+        echo "0 1 * * * python -m energy_cost_aggregations.main /data/input.csv >> /var/log/cron.log 2>&1" > /etc/cron.d/etl && \
+        chmod 0644 /etc/cron.d/etl && \
+        crontab /etc/cron.d/etl && \
+        touch /var/log/cron.log && \
+        cron -f
+
+volumes:
+  pgdata:
