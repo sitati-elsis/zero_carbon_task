@@ -11,12 +11,14 @@ services:
     ports:
       - "5432:5432"
     volumes:
+      # bind mount so you control disk usage on host
       - ./pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d energy_db"]
       interval: 5s
       timeout: 3s
       retries: 15
+    restart: unless-stopped
 
   # Run ETL once at startup so tables get created immediately
   etl-once:
@@ -31,6 +33,7 @@ services:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/energy_db
     volumes:
       - ./data/input.csv:/data/input.csv:ro
+    # Tip: add "--no-raw" if you want to skip staging rows to save space
     command: ["python", "-m", "energy_cost_aggregations.main", "/data/input.csv"]
     restart: "no"
 
@@ -56,6 +59,8 @@ services:
         crontab /etc/cron.d/etl && \
         touch /var/log/cron.log && \
         cron -f
+    restart: unless-stopped
+
   api:
     build:
       context: .
@@ -66,9 +71,27 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/energy_db
+      # Optional for future Entra ID switch:
+      # USE_ENTRA: "true"
+      # TENANT_ID: "<your-tenant-guid>"
+      # API_AUDIENCE: "api://<API_CLIENT_ID>"
     ports:
       - "8000:8000"
+    restart: unless-stopped
 
-
-volumes:
-  pgdata:
+  web:
+    build:
+      context: .
+      dockerfile: web_app/Dockerfile
+    container_name: r3-web
+    depends_on:
+      api:
+        condition: service_started
+    ports:
+      - "5173:5173"
+    environment:
+      PORT: "5173"
+    # Dev convenience: live-edit static files without rebuild
+    volumes:
+      - ./web_app/public:/app/public:ro
+    restart: unless-stopped

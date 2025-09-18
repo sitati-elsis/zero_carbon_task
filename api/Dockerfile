@@ -9,7 +9,10 @@ WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 
-# Copy API source
+# Include the ETL code so /admin/upload_csv can call it
+COPY etl_services/energy_cost_aggregations /app/energy_cost_aggregations
+
+# API source
 COPY api /app/api
 
 EXPOSE 8000

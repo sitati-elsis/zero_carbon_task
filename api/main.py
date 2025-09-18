@@ -4,7 +4,8 @@ import os
 from datetime import date
 from typing import Annotated, Literal, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, UploadFile, File
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text, bindparam, Date
 from sqlalchemy.engine import Engine
@@ -12,6 +13,15 @@ from sqlalchemy.exc import SQLAlchemyError
 
 APP_NAME = "Round 3 API"
 app = FastAPI(title=APP_NAME, version="1.0.0")
+
+# ------------------------------- CORS --------------------------------
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # dev-friendly; restrict in prod
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 # -------------------------------- DB --------------------------------
 def get_engine() -> Engine:
@@ -129,3 +139,49 @@ def get_usage(
     except SQLAlchemyError as e:
         raise HTTPException(status_code=500, detail=str(e))
     return [WeeklyUsage(**r) for r in rows]
+
+# -------------------------- Upload & refresh --------------------------
+# Manager-only: upload a CSV and refresh aggregates (runs ETL in-process)
+@app.post("/admin/upload_csv")
+def upload_csv(
+    principal: Annotated[Principal, Depends(get_principal)],  # <-- non-default first
+    file: UploadFile = File(...),
+):
+    # Only Manager can refresh
+    if principal.user != "Manager":
+        raise HTTPException(status_code=403, detail="Only Manager can upload")
+
+    # Import ETL helpers
+    try:
+        from energy_cost_aggregations.db import get_engine as etl_engine, init_db as etl_init
+        from energy_cost_aggregations.transform import load_csv, aggregate_daily, aggregate_weekly
+        from energy_cost_aggregations.main import upsert_daily, upsert_weekly
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"ETL import error: {e}")
+
+    # Save the uploaded file to a temp path
+    import tempfile
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".csv") as tmp:
+            tmp.write(file.file.read())
+            tmp_path = tmp.name
+    finally:
+        file.file.close()
+
+    try:
+        eng = etl_engine()   # uses same DATABASE_URL
+        etl_init(eng)
+        df = load_csv(tmp_path)
+        daily = aggregate_daily(df)
+        weekly = aggregate_weekly(df)
+        upsert_daily(eng, daily)
+        upsert_weekly(eng, weekly)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"ETL failed: {e}")
+    finally:
+        try:
+            os.remove(tmp_path)
+        except Exception:
+            pass
+
+    return {"status": "ok", "daily_rows": int(len(daily)), "weekly_rows": int(len(weekly))}
