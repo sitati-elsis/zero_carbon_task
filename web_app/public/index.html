@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Energy Dashboard</title>
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet">
+  <style>
+    :root { --bg:#0f172a; --panel:#111827; --muted:#9ca3af; --fg:#e5e7eb; --accent:#2563eb; }
+    body { margin:0; font-family:Inter,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial; background:var(--bg); color:var(--fg); }
+    header { padding:18px 20px; font-weight:700; border-bottom:1px solid #1f2937; }
+    .wrap { max-width:1100px; margin:28px auto; padding:0 16px; display:grid; gap:20px; grid-template-columns: 1fr 1.3fr 1fr; }
+    .card { background:var(--panel); border:1px solid #1f2937; border-radius:14px; padding:18px; }
+    .title { font-weight:700; font-size:18px; margin-bottom:14px; }
+    label { font-size:12px; color:var(--muted); display:block; margin:8px 0 6px; }
+    select,input[type="month"] { width:100%; background:#0b1220; color:var(--fg); border:1px solid #27304a; border-radius:10px; padding:10px 12px; }
+    button { background:var(--accent); border:0; color:#fff; padding:10px 14px; border-radius:10px; cursor:pointer; font-weight:600; }
+    button:disabled { opacity:.6; cursor:not-allowed; }
+    .grid { width:100%; border-collapse:collapse; }
+    .grid th, .grid td { padding:10px 8px; border-bottom:1px solid #1f2937; font-size:14px; }
+    .grid th { text-align:left; color:var(--muted); font-weight:600; }
+    .badge { display:inline-block; background:#0b1220; border:1px solid #27304a; border-radius:999px; padding:2px 8px; font-size:12px; color:#a7f3d0; margin-top:8px; }
+    .hint { color:var(--muted); font-size:13px; line-height:1.4; }
+    .row { display:flex; gap:10px; align-items:center; }
+  </style>
+</head>
+<body>
+  <header>Energy Dashboard</header>
+
+  <div class="wrap">
+    <!-- Login / Filters -->
+    <div class="card">
+      <div class="title">Login (Mock)</div>
+      <label>Role</label>
+      <select id="role">
+        <option>Manager</option>
+        <option>A</option>
+        <option>B</option>
+      </select>
+
+      <label>Venue</label>
+      <select id="venue">
+        <option>All</option>
+        <option>Venue_A</option>
+        <option>Venue_B</option>
+      </select>
+
+      <label>Granularity</label>
+      <select id="granularity">
+        <option value="monthly" selected>monthly</option>
+        <option value="weekly">weekly</option>
+        <option value="daily">daily</option>
+      </select>
+
+      <label>Month</label>
+      <input id="month" type="month" />
+
+      <div style="margin-top:14px">
+        <button id="loadBtn">Load</button>
+      </div>
+
+      <div id="status" class="badge"></div>
+    </div>
+
+    <!-- Results -->
+    <div class="card">
+      <div class="title"><span id="panelTitle">Monthly Totals</span></div>
+      <table class="grid" id="resultsTable"></table>
+    </div>
+
+    <!-- Upload -->
+    <div class="card">
+      <div class="title">Upload CSV (Manager only)</div>
+      <input id="file" type="file" accept=".csv" />
+      <div style="margin-top:12px">
+        <button id="uploadBtn">Upload &amp; Refresh</button>
+      </div>
+      <p class="hint" style="margin-top:12px">
+        After upload, the server runs the ETL to recompute aggregates.
+      </p>
+    </div>
+  </div>
+
+  <script>
+    // ---------- helpers ----------
+    const fmt = n => (Math.round(Number(n) * 100) / 100).toFixed(2);
+    const pound = n => "£ " + fmt(n);
+
+    function firstLastOfMonth(ym) {
+      const [y,m] = ym.split('-').map(Number);
+      const start = new Date(y, m-1, 1);
+      const end = new Date(y, m, 0); // last day
+      return { start: start.toISOString().slice(0,10), end: end.toISOString().slice(0,10) };
+    }
+
+    function apiBase() {
+      return localStorage.getItem('api_base') || 'http://localhost:8000';
+    }
+
+    async function fetchUsage(venue, granularity, start, end, role) {
+      const url = `${apiBase()}/usage/${encodeURIComponent(venue)}?granularity=${granularity}&start=${start}&end=${end}&limit=5000`;
+      const r = await fetch(url, { headers: { 'X-Mock-User': role } });
+      if (!r.ok) {
+        const t = await r.text();
+        throw new Error(`API ${r.status}: ${t}`);
+      }
+      return r.json();
+    }
+
+    function groupBy(arr, keyFn) {
+      const map = new Map();
+      for (const item of arr) {
+        const k = keyFn(item);
+        if (!map.has(k)) map.set(k, []);
+        map.get(k).push(item);
+      }
+      return map;
+    }
+
+    // ---------- renderers ----------
+    function renderMonthly(rows) {
+      document.getElementById('panelTitle').textContent = 'Monthly Totals';
+      const tbl = document.getElementById('resultsTable');
+      tbl.innerHTML = `
+        <tr><th>Venue</th><th>kWh (sum)</th><th>£ (sum)</th></tr>
+      `;
+      const byVenue = groupBy(rows, r => r.venue_id);
+      for (const [venue, list] of byVenue.entries()) {
+        const kwh = list.reduce((a,b) => a + Number(b.total_kwh), 0);
+        const cost = list.reduce((a,b) => a + Number(b.total_cost), 0);
+        tbl.insertAdjacentHTML('beforeend',
+          `<tr><td>${venue}</td><td>${fmt(kwh)}</td><td>${pound(cost)}</td></tr>`);
+      }
+    }
+
+    function renderWeekly(rows) {
+      document.getElementById('panelTitle').textContent = 'Weekly Totals';
+      const tbl = document.getElementById('resultsTable');
+      tbl.innerHTML = `<tr><th>Venue</th><th>Week</th><th>kWh</th><th>£</th></tr>`;
+      for (const r of rows) {
+        const label = `${r.week_start} → ${r.week_end}`;
+        tbl.insertAdjacentHTML('beforeend',
+          `<tr><td>${r.venue_id}</td><td>${label}</td><td>${fmt(r.total_kwh)}</td><td>${pound(r.total_cost)}</td></tr>`);
+      }
+    }
+
+    function renderDaily(rows) {
+      document.getElementById('panelTitle').textContent = 'Daily Totals';
+      const tbl = document.getElementById('resultsTable');
+      tbl.innerHTML = `<tr><th>Venue</th><th>Date</th><th>kWh</th><th>£</th></tr>`;
+      for (const r of rows) {
+        tbl.insertAdjacentHTML('beforeend',
+          `<tr><td>${r.venue_id}</td><td>${r.usage_date}</td><td>${fmt(r.total_kwh)}</td><td>${pound(r.total_cost)}</td></tr>`);
+      }
+    }
+
+    // ---------- actions ----------
+    async function load() {
+      const role = document.getElementById('role').value;
+      const venueSel = document.getElementById('venue').value;  // "All" or specific
+      const gran = document.getElementById('granularity').value;
+      const ym = document.getElementById('month').value || new Date().toISOString().slice(0,7);
+      const { start, end } = firstLastOfMonth(ym);
+
+      const venues = (role === 'Manager' && venueSel === 'All') ? ['Venue_A','Venue_B'] : [venueSel];
+      const status = document.getElementById('status');
+      status.textContent = `API: ${apiBase()} • Loading...`;
+      try {
+        let rows = [];
+        if (gran === 'weekly') {
+          for (const v of venues) {
+            const r = await fetchUsage(v, 'weekly', start, end, role);
+            rows.push(...r);
+          }
+          // sort by venue then week_start
+          rows.sort((a,b) => (a.venue_id+b.week_start).localeCompare(b.venue_id+a.week_start));
+          renderWeekly(rows);
+        } else if (gran === 'daily') {
+          for (const v of venues) {
+            const r = await fetchUsage(v, 'daily', start, end, role);
+            rows.push(...r);
+          }
+          rows.sort((a,b) => (a.venue_id+a.usage_date).localeCompare(b.venue_id+b.usage_date));
+          renderDaily(rows);
+        } else {
+          // monthly – derive by summing daily rows for the selected month
+          for (const v of venues) {
+            const r = await fetchUsage(v, 'daily', start, end, role);
+            rows.push(...r);
+          }
+          renderMonthly(rows);
+        }
+        status.textContent = `API: ${apiBase()} • Loaded ${rows.length} rows (${start} → ${end})`;
+      } catch (e) {
+        status.textContent = `Error: ${e.message}`;
+      }
+    }
+
+    async function uploadCsv() {
+      const role = document.getElementById('role').value;
+      if (role !== 'Manager') {
+        alert('Only Manager can upload.');
+        return;
+      }
+      const f = document.getElementById('file').files[0];
+      if (!f) return alert('Choose a CSV first.');
+      const fd = new FormData();
+      fd.append('file', f);
+      const r = await fetch(`${apiBase()}/admin/upload_csv`, {
+        method: 'POST',
+        headers: { 'X-Mock-User': role },
+        body: fd
+      });
+      if (!r.ok) {
+        const t = await r.text();
+        alert(`Upload failed: ${t}`);
+      } else {
+        const j = await r.json();
+        alert(`Upload ok: daily=${j.daily_rows}, weekly=${j.weekly_rows}`);
+        load(); // refresh
+      }
+    }
+
+    // init
+    document.getElementById('month').value = new Date().toISOString().slice(0,7);
+    document.getElementById('loadBtn').onclick = load;
+    document.getElementById('uploadBtn').onclick = uploadCsv;
+    load();
+  </script>
+</body>
+</html>
