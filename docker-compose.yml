@@ -56,6 +56,19 @@ services:
         crontab /etc/cron.d/etl && \
         touch /var/log/cron.log && \
         cron -f
+  api:
+    build:
+      context: .
+      dockerfile: api/Dockerfile
+    container_name: r3-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://postgres:postgres@postgres:5432/energy_db
+    ports:
+      - "8000:8000"
+
 
 volumes:
   pgdata:
