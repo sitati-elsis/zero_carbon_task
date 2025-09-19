@@ -100,7 +100,7 @@ def load_csv(path: str) -> pd.DataFrame:
     df["datetime"] = pd.to_datetime(df["datetime"])
     df["kWh"] = pd.to_numeric(df["kWh"])
     df["cost/kWh (£)"] = pd.to_numeric(df["cost/kWh (£)"])
-    df["row_cost"] = df["kWh"] * df["cost/kWh (£)"])
+    df["row_cost"] = df["kWh"] * df["cost/kWh (£)"]
     return df
 
 
