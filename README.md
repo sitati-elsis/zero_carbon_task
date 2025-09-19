@@ -273,3 +273,139 @@ Replace the `X-Mock-User` header with **JWT validation**:
 
 ---
 
+
+## Productionization on Azure
+
+This repo is intentionally simple for a take‑home. Below is a pragmatic path to production on **Azure** that preserves the core model (CSV → aggregates → API → UI) while hardening security, reliability, and operations.
+
+### High‑level target architecture
+
+```
+Browser (MSAL.js) ──► Web App (Static Web Apps / Frontend)
+      │                      │
+      │  Bearer token        ▼
+      └──────────────► API (Container Apps / AKS, FastAPI)
+                             │
+     Signed SAS URL (GET)    │  App Insights + Logging
+              ▲              │
+              │              ▼
+        Blob Storage  ◄── ADF trigger (on new blob or 01:00)
+              │                     │
+              │           (Custom Activity / Data Flow / Databricks)
+              ▼                     ▼
+          Landing / Raw  ─────►  Aggregates in Azure SQL DB
+                                (daily/weekly)
+```
+
+### Storage (Azure Blob)
+- Create a **Storage Account** with containers:
+  - `landing/` – user uploads go here (SAS upload, immutable).
+  - `raw/` – archived copies (lifecycle policy to cool/archive tiers).
+  - `processed/` – optional, e.g., Parquet/Delta for data science.
+- **Upload flow**: the API issues **time‑limited SAS** (or user delegation SAS) for `PUT` to `landing/filename.csv`. The browser uploads **directly to Blob** (no API data path), then calls `/admin/notify_upload` **or** relies on Blob event → ADF trigger.
+- **Security**: use **private endpoints** + VNet integration for API/ADF; disable public Blob if feasible. Store secrets in **Key Vault**.
+
+### Orchestration (Azure Data Factory)
+Two solid patterns—pick one:
+
+1) **Custom Activity (containerized Python)**  
+   - Push the existing ETL image to **Azure Container Registry (ACR)**.  
+   - ADF pipeline steps:
+     1. **Get Metadata** (new blob in `landing/`)
+     2. **Custom Activity** → run your container with arguments `python -m energy_cost_aggregations.main <blob SAS URL> --no-raw`
+        - Mount a temp volume; your code streams blob → DataFrame.
+        - Pass connection via **Key Vault linked service**.
+     3. **Copy/Archive** blob from `landing/` → `raw/yyy/mm/dd/file.csv`
+   - Schedule: **01:00** (UTC) via ADF trigger; also **Event trigger** on new blob.
+
+2) **Mapping Data Flow** (low‑code)  
+   - Copy `landing/*.csv` → **staging table** (`raw_energy_usage`).
+   - Use a **Data Flow** to compute **daily/weekly** aggregates and **upsert** into target tables (`energy_agg_daily`, `energy_agg_weekly`).
+   - Add a **Delete**/**Move** step to archive file.
+
+> For more advanced pipelines, consider **Synapse Pipelines** or **Databricks** (if volume grows / need Spark).
+
+### Database (Azure SQL Database)
+- Use a single **Azure SQL DB** (General Purpose / Serverless).  
+- Translate the existing Postgres schema to SQL Server (types: `DATE` → `date`, `REAL` → `float`/`decimal(18,4)`). Primary keys stay the same.
+- Example **SQLAlchemy** connection string (managed identity):
+  ```python
+  # mssql + ODBC Driver 18 + Entra ID (workload identity / managed identity)
+  DATABASE_URL = (
+      "mssql+pyodbc://@your-sql-server.database.windows.net/energy_db"
+      "?driver=ODBC+Driver+18+for+SQL+Server"
+      "&authentication=ActiveDirectoryMsi"
+  )
+  ```
+- For local dev, use **username/password** or **Azure AD interactive** authentication.
+- Manage schema changes with **Alembic** migrations (generate, review, apply in CI/CD).
+
+> If you prefer to stay on Postgres, use **Azure Database for PostgreSQL Flexible Server**; the current schema & code work as‑is with the `postgresql+psycopg` driver.
+
+### Authentication & Authorization (Entra ID)
+- **Front‑end** uses **MSAL.js** to sign in and acquire an **access token** for your API (audience = your App Registration).  
+- **API** validates JWTs:
+  - Verify **issuer** (`login.microsoftonline.com/{tenant}/v2.0`), **audience**, and **exp/nbf**.
+  - Read `roles` claim (App Roles): `Manager`, `Venue_A_Reader`, `Venue_B_Reader` (or a dynamic mapping from DB/groups).
+  - Cache JWKS and enforce token clock‑skew.
+- **RBAC mapping**:
+  - `Manager` → all venues + upload permission.
+  - `*_Reader` → specific venue(s) only.
+- Lock **CORS** to your production origin(s) and require **HTTPS** end‑to‑end.
+
+### Deployments (Container Apps or AKS)
+- **Azure Container Apps (ACA)** is a great fit for API & Web:
+  - Simple revisions, HTTPS, autoscaling (KEDA), Dapr support.
+  - Connect to ACR, enable **managed identity** for Key Vault and SQL DB.
+- Alternatively, **AKS** for full Kubernetes control; add Ingress + cert‑manager + HPA.
+
+### CI/CD (GitHub Actions)
+- **Build & test** on every PR:
+  - Run **unit tests** (ETL + API), including SQLite‑backed API tests.
+  - Run linters/formatters (see *Quality* below).
+- **Build & push** multi‑arch images to **ACR**:
+- Use a separate workflow to **publish ADF** (ARM/Bicep) and run **Alembic** migrations before updating app images.
+
+### Quality (linting, typing, formatting)
+- Add to `requirements-dev.txt`:
+  - **ruff** (lint), **black** (format), **mypy** (typing), **pytest** (tests).
+- Configure **pre‑commit**:
+  ```yaml
+  # .pre-commit-config.yaml
+  repos:
+    - repo: https://github.com/astral-sh/ruff-pre-commit
+      rev: v0.6.4
+      hooks: [ {id: ruff} ]
+    - repo: https://github.com/psf/black
+      rev: 24.8.0
+      hooks: [ {id: black} ]
+    - repo: https://github.com/pre-commit/mirrors-mypy
+      rev: v1.11.2
+      hooks: [ {id: mypy, additional_dependencies: ["sqlalchemy-stubs"] } ]
+  ```
+- Enforce in CI (see workflow above).
+
+### Observability & operations
+- **Application Insights** for API & web (OpenTelemetry exporter or `opencensus-ext-azure`).  
+- **Structured logging** (JSON) + log correlation (traceparent headers).
+- **Azure Monitor** for ADF pipeline runs, alerts on failures/latency.
+- **Dashboards**: ingestion lag, API P95 latency, DB DTU %, error rates.
+
+### Security
+- All secrets in **Key Vault** (API → Key Vault via managed identity).
+- **Private endpoints** for SQL/Storage; restrict egress.  
+- **Dependabot** for Python/NPM updates. SBOM (e.g., `syft`) and image scanning.
+- Set strict **CORS** and **CSP** for the web app; HTTPS only.
+
+### Scalability & resilience
+- Container Apps autoscaling (KEDA) on CPU/RPS/queue length.
+- ADF pipeline retries with exponential backoff; dead‑letter failed blobs to `errors/`.
+- Database: **serverless** with auto‑pause or scale to Business Critical if needed.
+- Idempotent upserts (already implemented); safe to re‑run ETL.
+
+### Data governance
+- Keep raw files in **`raw/`** with lifecycle/retention policies.
+- Track **data provenance** (blob path, checksum, load timestamp) in audit tables.
+- Use **Alembic** migrations for schema evolution; backfill pipelines for historical data.
+
+---
